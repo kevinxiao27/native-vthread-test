@@ -30,7 +30,7 @@ import java.util.zip.CRC32;
 public class ClientWorker implements Runnable {
 
     static final int CMD_ADD        = 0x21;
-    static final int SOCKET_TIMEOUT = 100;   // ms per receive attempt
+    static final int SOCKET_TIMEOUT = 150;   // ms per receive attempt
     static final int MAX_RETRIES    = 1;     // no retry — drops counted as errors
     static final int BUFFER_SIZE    = 4096;
 

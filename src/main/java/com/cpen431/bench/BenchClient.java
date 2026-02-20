@@ -37,24 +37,35 @@ public class BenchClient {
         System.out.printf("  thread models  : native platform threads vs virtual threads (Loom)%n");
         System.out.printf("%n");
 
-        // Warm up: single-threaded, not counted in results
-        System.err.println("Warming up server (10 ops)...");
-        warmUp(addr, port);
+        // Warm up: ramp up concurrency to prime the server's send queue and JIT
+        System.err.println("Warming up server...");
+        warmUp(addr, port, 1,   200);
+        warmUp(addr, port, 50,  50);
+        warmUp(addr, port, 200, 20);
+        Thread.sleep(300);
         System.err.println("Warmup done.\n");
 
         BenchRunner runner = new BenchRunner(addr, port, opsPerClient, CONCURRENCY_LEVELS);
         runner.run();
     }
 
-    private static void warmUp(InetAddress addr, int port) throws Exception {
+    private static void warmUp(InetAddress addr, int port, int concurrency, int ops) throws Exception {
         java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-        ClientWorker w = new ClientWorker(addr, port, 10, latch);
-        Thread t = Thread.ofPlatform().unstarted(w);
-        t.start();
+        Thread[] threads = new Thread[concurrency];
+        ClientWorker[] workers = new ClientWorker[concurrency];
+        for (int i = 0; i < concurrency; i++) {
+            workers[i] = new ClientWorker(addr, port, ops, latch);
+            threads[i] = Thread.ofPlatform().unstarted(workers[i]);
+            threads[i].start();
+        }
         latch.countDown();
-        t.join();
-        if (w.errorCount > 0) {
-            System.err.printf("WARNING: %d warm-up errors — is the server running?%n", w.errorCount);
+        int errors = 0;
+        for (int i = 0; i < concurrency; i++) {
+            threads[i].join();
+            errors += workers[i].errorCount;
+        }
+        if (errors > 0) {
+            System.err.printf("WARNING: %d warm-up errors — is the server running?%n", errors);
         }
     }
 }
