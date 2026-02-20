@@ -5,19 +5,49 @@ import com.cpen431.a4.proto.KVStoreProto.kvReply;
 import com.cpen431.a4.proto.KVStoreProto.kvRequest;
 import com.google.protobuf.ByteString;
 
-import java.net.DatagramPacket;
-import java.net.DatagramSocket;
-import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.nio.ByteBuffer;
-import java.util.Arrays;
+import java.nio.channels.DatagramChannel;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
 import java.util.Random;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.zip.CRC32;
 
 /**
- * One concurrent client.  Opens its own DatagramSocket, sends OPS_PER_CLIENT
- * addition requests (command 0x21) to the server, and records per-op latency.
+ * One concurrent client task.
+ *
+ * Implements Callable so it can be submitted to any ExecutorService —
+ * the executor (fixed platform-thread pool vs virtual-thread executor)
+ * is the only thing that changes between the two benchmark modes.
+ *
+ * Each task opens its own DatagramChannel + Selector for the duration of
+ * its ops, then closes them.
+ *
+ * WHY DatagramChannel + Selector INSTEAD OF DatagramSocket:
+ * ---------------------------------------------------------
+ * DatagramSocket.receive() with setSoTimeout() delegates to the old
+ * PlainDatagramSocketImpl which calls a native blocking socketReceive().
+ * In Java 21 Project Loom, this is an uncooperative blocking call that
+ * PINS the carrier thread — the virtual thread cannot be unmounted while
+ * waiting.  With 1000 VTs and 10 carrier threads (= availableProcessors()),
+ * all 10 carriers get pinned within milliseconds, the ForkJoinPool stalls,
+ * and no new work can proceed.  This caused the virtual thread collapse
+ * observed at 1000+ clients in our benchmarks.
+ *
+ * DatagramChannel (NIO) with a Selector is Loom-cooperative:
+ *   1. Channel is set to NON-BLOCKING mode.
+ *   2. Selector.select(timeout) is the blocking call — it does NOT pin a
+ *      carrier thread in Java 21; the virtual thread parks and yields its
+ *      carrier to other VTs.
+ *   3. After select() returns (data ready or timeout), we do a non-blocking
+ *      channel.receive() to read the datagram.
+ *
+ * Each ClientWorker creates one Selector for the lifetime of its ops.
+ * The Selector is registered once with OP_READ and reused per-op.
  *
  * Wire format for 0x21 (ADD):
  *   kvRequest.key   = param1 as 4-byte big-endian int
@@ -27,66 +57,68 @@ import java.util.zip.CRC32;
  *   kvReply.errCode = 0x00
  *   kvReply.value   = (param1 + param2) as 4-byte big-endian int
  */
-public class ClientWorker implements Runnable {
+public class ClientWorker implements Callable<ClientWorker.Result> {
 
-    static final int CMD_ADD        = 0x21;
-    static final int SOCKET_TIMEOUT = 150;   // ms per receive attempt
-    static final int MAX_RETRIES    = 1;     // no retry — drops counted as errors
-    static final int BUFFER_SIZE    = 4096;
+    static final int  CMD_ADD           = 0x21;
+    static final long SOCKET_TIMEOUT_MS = 200;  // per-op timeout passed to Selector.select()
+    static final int  MAX_RETRIES       = 2;
+    static final int  BUFFER_SIZE       = 4096;
 
-    private final InetAddress serverAddr;
-    private final int         serverPort;
-    private final int         opsPerClient;
-    private final CountDownLatch startGun;   // all threads start simultaneously
+    /** Immutable result returned from call(). */
+    public record Result(long[] latenciesNs, int errorCount) {}
 
-    // Written by run(), read by BenchRunner after thread completes
-    volatile long[] latenciesNs;
-    volatile int    errorCount;
+    private final InetSocketAddress serverAddr;
+    private final int               opsPerClient;
+    private final CountDownLatch    startGun;
 
-    public ClientWorker(InetAddress serverAddr, int serverPort,
+    public ClientWorker(InetSocketAddress serverAddr,
                         int opsPerClient, CountDownLatch startGun) {
         this.serverAddr   = serverAddr;
-        this.serverPort   = serverPort;
         this.opsPerClient = opsPerClient;
         this.startGun     = startGun;
     }
 
     @Override
-    public void run() {
+    public Result call() {
         long[] lats   = new long[opsPerClient];
         int    errors = 0;
         Random rng    = new Random();
 
-        try (DatagramSocket sock = new DatagramSocket()) {
-            sock.setSoTimeout(SOCKET_TIMEOUT);
+        try (DatagramChannel ch = DatagramChannel.open();
+             Selector sel = Selector.open()) {
 
-            startGun.await();   // synchronized start
+            ch.bind(null);                      // bind to any ephemeral local port
+            ch.configureBlocking(false);        // must be non-blocking to register with Selector
+            ch.register(sel, SelectionKey.OP_READ);
+
+            startGun.await();                   // synchronized start across all tasks
 
             for (int i = 0; i < opsPerClient; i++) {
-                int a = rng.nextInt(100_000);
-                int b = rng.nextInt(100_000);
+                int a        = rng.nextInt(100_000);
+                int b        = rng.nextInt(100_000);
                 int expected = a + b;
 
                 long t0 = System.nanoTime();
-                boolean ok = sendAndVerify(sock, a, b, expected);
+                boolean ok = sendAndVerify(ch, sel, a, b, expected);
                 long t1 = System.nanoTime();
 
                 lats[i] = t1 - t0;
                 if (!ok) errors++;
             }
         } catch (Exception e) {
-            errors += opsPerClient; // whole socket failed
+            errors += opsPerClient; // whole channel failed — count all ops as errors
         }
 
-        latenciesNs = lats;
-        errorCount  = errors;
+        return new Result(lats, errors);
     }
 
     // -----------------------------------------------------------------------
 
-    private boolean sendAndVerify(DatagramSocket sock, int a, int b, int expected) {
-        byte[] msgIdBytes = uuidToBytes(UUID.randomUUID());
-        ByteString msgId  = ByteString.copyFrom(msgIdBytes);
+    private boolean sendAndVerify(DatagramChannel ch, Selector sel,
+                                  int a, int b, int expected) throws Exception {
+
+        byte[]     msgIdBytes = uuidToBytes(UUID.randomUUID());
+        ByteString msgId      = ByteString.copyFrom(msgIdBytes);
 
         kvRequest req = kvRequest.newBuilder()
                 .setCommand(CMD_ADD)
@@ -103,38 +135,47 @@ public class ClientWorker implements Runnable {
                 .setCheckSum(checksum)
                 .build();
 
-        byte[] outBytes = wire.toByteArray();
-        DatagramPacket outPkt = new DatagramPacket(outBytes, outBytes.length, serverAddr, serverPort);
-
-        byte[] inBuf = new byte[BUFFER_SIZE];
-        DatagramPacket inPkt = new DatagramPacket(inBuf, inBuf.length);
+        byte[]     outBytes = wire.toByteArray();
+        ByteBuffer inBuf    = ByteBuffer.allocate(BUFFER_SIZE);
 
         for (int attempt = 0; attempt < MAX_RETRIES; attempt++) {
+            // Send (non-blocking send on DatagramChannel is fine — datagrams are atomic)
+            ch.send(ByteBuffer.wrap(outBytes), serverAddr);
+
+            // Wait for reply with timeout.
+            // Selector.select(timeout) parks the virtual thread (Loom-cooperative),
+            // releasing the carrier for other VTs.
+            sel.select(SOCKET_TIMEOUT_MS);
+            sel.selectedKeys().clear();
+
+            // Non-blocking receive
+            inBuf.clear();
+            SocketAddress from = ch.receive(inBuf);
+            if (from == null) continue; // timed out — retry
+
+            inBuf.flip();
+            byte[] inData = new byte[inBuf.remaining()];
+            inBuf.get(inData);
+
+            Msg resp;
             try {
-                sock.send(outPkt);
-                sock.receive(inPkt);
-
-                byte[] inData = Arrays.copyOf(inBuf, inPkt.getLength());
-                Msg resp = Msg.parseFrom(inData);
-
-                // Verify response checksum
-                long expectedCs = crc32(resp.getMessageID(), resp.getPayload());
-                if (expectedCs != resp.getCheckSum()) continue;
-
-                // Must echo back the same message ID
-                if (!resp.getMessageID().equals(msgId)) continue;
-
-                kvReply reply = kvReply.parseFrom(resp.getPayload());
-                if (reply.getErrCode() != 0x00) return false;
-
-                int result = byteStringToInt(reply.getValue());
-                return result == expected;
-
+                resp = Msg.parseFrom(inData);
             } catch (Exception ignored) {
-                // timeout or parse error → retry
+                continue;
             }
+
+            long expectedCs = crc32(resp.getMessageID(), resp.getPayload());
+            if (expectedCs != resp.getCheckSum()) continue;
+
+            if (!resp.getMessageID().equals(msgId)) continue;
+
+            kvReply reply = kvReply.parseFrom(resp.getPayload());
+            if (reply.getErrCode() != 0x00) return false;
+
+            int result = byteStringToInt(reply.getValue());
+            return result == expected;
         }
-        return false; // all retries exhausted
+        return false;
     }
 
     // -----------------------------------------------------------------------

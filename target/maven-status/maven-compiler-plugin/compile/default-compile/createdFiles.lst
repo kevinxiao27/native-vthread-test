@@ -8,6 +8,7 @@ com/cpen431/a4/proto/KVStoreProto$kvReply$Builder.class
 com/cpen431/bench/ClientWorker.class
 com/cpen431/a4/proto/KVStoreProto$kvRequest$Builder.class
 com/cpen431/bench/BenchRunner.class
+com/cpen431/bench/ClientWorker$Result.class
 com/cpen431/a4/proto/KVStoreProto$kvReply.class
 com/cpen431/a4/proto/KVStoreProto$MsgOrBuilder.class
 com/cpen431/a4/proto/KVStoreProto$Msg$1.class

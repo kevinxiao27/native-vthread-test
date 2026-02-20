@@ -1,38 +1,48 @@
 package com.cpen431.bench;
 
-import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /**
  * Orchestrates the full benchmark sweep.
  *
- * For each concurrency level, it runs:
- *   1. Native platform threads  (Thread.ofPlatform())
- *   2. Virtual threads          (Thread.ofVirtual())
+ * For each concurrency level N, two runs are performed:
  *
- * Each run: all N client workers start simultaneously via CountDownLatch,
- * each sends OPS_PER_CLIENT addition requests, results are aggregated.
+ *   NATIVE  — Executors.newFixedThreadPool(N)
+ *             Each task runs on a dedicated OS (platform) thread.
+ *             Total OS threads created = N.  This is the classic model.
+ *
+ *   VIRTUAL — Executors.newVirtualThreadPerTaskExecutor()
+ *             Each task runs on a virtual thread, M:N scheduled onto a
+ *             ForkJoinPool of ~CPU-count carrier OS threads.
+ *             Total OS threads created = ~10 (carrier pool), regardless of N.
+ *
+ * Both executors receive the exact same set of ClientWorker Callable tasks and
+ * the same CountDownLatch start barrier — the only variable is the executor.
+ *
+ * This avoids the previous architecture's problem of spawning N raw OS threads
+ * via Thread.ofPlatform(), which hit macOS ulimit -u at high N and masked the
+ * real throughput/latency differences.
  */
 public class BenchRunner {
 
-    private final InetAddress serverAddr;
-    private final int         serverPort;
-    private final int         opsPerClient;
-    private final int[]       concurrencyLevels;
+    private final InetSocketAddress serverAddr;
+    private final int               opsPerClient;
+    private final int[]             concurrencyLevels;
 
-    public BenchRunner(InetAddress serverAddr, int serverPort,
+    public BenchRunner(InetSocketAddress serverAddr,
                        int opsPerClient, int[] concurrencyLevels) {
         this.serverAddr        = serverAddr;
-        this.serverPort        = serverPort;
         this.opsPerClient      = opsPerClient;
         this.concurrencyLevels = concurrencyLevels;
     }
 
-    public List<BenchResult> run() throws InterruptedException {
+    public List<BenchResult> run() throws Exception {
         List<BenchResult> results = new ArrayList<>();
 
         printHeader();
@@ -45,7 +55,7 @@ public class BenchRunner {
             printRow(native_);
             printRow(virtual_);
 
-            // Small pause between levels so the server drains its cache
+            // Let the server's send queue and OS socket buffers drain between levels
             Thread.sleep(500);
         }
 
@@ -55,46 +65,45 @@ public class BenchRunner {
 
     // -----------------------------------------------------------------------
 
-    private BenchResult runLevel(int n, boolean useVirtual) throws InterruptedException {
+    private BenchResult runLevel(int n, boolean useVirtual) throws Exception {
         String model = useVirtual ? "VIRTUAL" : "NATIVE ";
         System.err.printf("  Running %-8s concurrency=%-5d ...", model, n);
 
-        ClientWorker[] workers = new ClientWorker[n];
         CountDownLatch startGun = new CountDownLatch(1);
 
+        // Build all tasks before creating the executor so setup cost isn't measured
+        List<ClientWorker> workers = new ArrayList<>(n);
         for (int i = 0; i < n; i++) {
-            workers[i] = new ClientWorker(serverAddr, serverPort, opsPerClient, startGun);
+            workers.add(new ClientWorker(serverAddr, opsPerClient, startGun));
         }
 
-        Thread[] threads = new Thread[n];
-        Thread.Builder builder = useVirtual
-                ? Thread.ofVirtual()
-                : Thread.ofPlatform();
+        ExecutorService executor = useVirtual
+                ? Executors.newVirtualThreadPerTaskExecutor()
+                : Executors.newFixedThreadPool(n);
 
-        for (int i = 0; i < n; i++) {
-            threads[i] = builder.unstarted(workers[i]);
+        List<Future<ClientWorker.Result>> futures = new ArrayList<>(n);
+        for (ClientWorker w : workers) {
+            futures.add(executor.submit(w));
         }
-
-        for (Thread t : threads) t.start();
 
         long wallStart = System.nanoTime();
-        startGun.countDown(); // release all threads simultaneously
+        startGun.countDown();   // all tasks fire simultaneously
 
-        for (Thread t : threads) t.join();
+        // Collect results
+        long[] allLats = new long[n * opsPerClient];
+        int    errors  = 0;
+        int    idx     = 0;
+
+        for (Future<ClientWorker.Result> f : futures) {
+            ClientWorker.Result r = f.get(); // blocks until that task completes
+            System.arraycopy(r.latenciesNs(), 0, allLats, idx, r.latenciesNs().length);
+            idx    += r.latenciesNs().length;
+            errors += r.errorCount();
+        }
+
         long wallEnd = System.nanoTime();
 
-        // Aggregate
-        int totalOps    = n * opsPerClient;
-        long[] allLats  = new long[totalOps];
-        int errors      = 0;
-        int idx         = 0;
-        for (ClientWorker w : workers) {
-            if (w.latenciesNs != null) {
-                System.arraycopy(w.latenciesNs, 0, allLats, idx, w.latenciesNs.length);
-                idx += w.latenciesNs.length;
-            }
-            errors += w.errorCount;
-        }
+        executor.shutdown();
 
         BenchResult result = new BenchResult(n, model.trim(), allLats, errors, wallEnd - wallStart);
         System.err.printf(" done (%.1f req/s, %d errors)\n", result.throughput(), errors);
