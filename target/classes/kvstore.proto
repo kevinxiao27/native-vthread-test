@@ -1,0 +1,28 @@
+syntax = "proto3";
+
+package com.cpen431.a4;
+
+option java_package = "com.cpen431.a4.proto";
+option java_outer_classname = "KVStoreProto";
+
+message kvRequest {
+    uint32 command = 1;
+    optional bytes key = 2;
+    optional bytes value = 3;
+    optional int32 version = 4;
+}
+
+message kvReply {
+    uint32 errCode = 1;
+    optional bytes value = 2;
+    optional int32 pid = 3;
+    optional int32 version = 4;
+    optional int32 overloadWaitTime = 5;
+    optional int32 membershipCount = 6;
+}
+
+message Msg {
+    bytes messageID = 1;
+    bytes payload = 2;
+    fixed64 checkSum = 3;
+}

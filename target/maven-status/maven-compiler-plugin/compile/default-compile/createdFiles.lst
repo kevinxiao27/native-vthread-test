@@ -1,0 +1,17 @@
+com/cpen431/a4/proto/KVStoreProto$kvReply$1.class
+com/cpen431/a4/proto/KVStoreProto$kvRequest$1.class
+com/cpen431/a4/proto/KVStoreProto$Msg.class
+com/cpen431/a4/proto/KVStoreProto$kvReplyOrBuilder.class
+com/cpen431/bench/BenchClient.class
+com/cpen431/a4/proto/KVStoreProto$Msg$Builder.class
+com/cpen431/a4/proto/KVStoreProto$kvReply$Builder.class
+com/cpen431/bench/ClientWorker.class
+com/cpen431/a4/proto/KVStoreProto$kvRequest$Builder.class
+com/cpen431/bench/BenchRunner.class
+com/cpen431/a4/proto/KVStoreProto$kvReply.class
+com/cpen431/a4/proto/KVStoreProto$MsgOrBuilder.class
+com/cpen431/a4/proto/KVStoreProto$Msg$1.class
+com/cpen431/a4/proto/KVStoreProto$kvRequest.class
+com/cpen431/bench/BenchResult.class
+com/cpen431/a4/proto/KVStoreProto.class
+com/cpen431/a4/proto/KVStoreProto$kvRequestOrBuilder.class
